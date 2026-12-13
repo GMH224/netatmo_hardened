@@ -23,7 +23,9 @@ Addresses defects C-8, C-9, C-18 and external findings SEC-002 through SEC-006.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import json
+import re
+from collections.abc import Collection, Mapping
 from typing import Any, Final
 
 # Upper bound on how many members of an inbound collection are processed.
@@ -44,6 +46,32 @@ CONTROL_CHARACTERS: Final = frozenset(
 
 # The key naming an event's type in a Netatmo payload.
 EVENT_TYPE_KEY: Final = "event_type"
+
+# The key naming the delivery channel of a Netatmo payload.
+PUSH_TYPE_KEY: Final = "push_type"
+
+# [hardened-fork] R-02. Shape of a Netatmo event type: lower-case snake_case,
+# bounded. Every type Netatmo is known to send fits (``movement``,
+# ``set_point``, ``sound_test``, ``co_detected`` ...), and nothing that could
+# collide with an internal dispatcher signal does - ``None``, anything with a
+# hyphen, whitespace, a newline or upper case.
+#
+# This is deliberately a *shape* rule, not an exhaustive list. The smoke and
+# CO detectors send event types this integration has no constant for, and
+# operators automate on them; an exact allowlist would silently drop safety
+# alarms the first time Netatmo added one.
+EVENT_TYPE_PATTERN: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+# [hardened-fork] R-04. Bounds on an inbound body. Netatmo payloads are a few
+# hundred bytes to a few kilobytes and at most four levels deep. Everything
+# accepted is published on the event bus and written to the recorder, so the
+# bounds are what an attacker holding the webhook id can make us store.
+MAX_BODY_CHARACTERS: Final = 64 * 1024
+MAX_NESTING_DEPTH: Final = 10
+
+# Members of a nested collection that are each published as their own event.
+# Lower than MAX_COLLECTION_ITEMS because each one is a full event on the bus.
+MAX_FANOUT: Final = 16
 
 # Fields that establish *which* home, device, room or module an event concerns.
 # These are taken from the authenticated parent envelope and may never be
@@ -152,8 +180,16 @@ def merge_subevent(
     # The collection itself must not travel inside its own members.
     merged.pop(collection_key, None)
 
-    # A sub-event's own `type` names the event it becomes.
-    if (nested_type := identifier(subevent, "type")) is not None:
+    # A sub-event's own `type` names the event it becomes - and only that.
+    #
+    # [hardened-fork] R-11, found by fuzzing. 0.1.4 let a member that carried
+    # an ``event_type`` key of its own override the parent's through the
+    # ``{**parent, **subevent}`` spread, bypassing the `type` check above; and
+    # a member with no valid `type` inherited the parent's, so every such
+    # member re-fired the parent event. A member without a well-formed
+    # `type` now has no event type, and the caller drops it.
+    merged.pop(EVENT_TYPE_KEY, None)
+    if (nested_type := event_type(subevent, "type")) is not None:
         merged[EVENT_TYPE_KEY] = nested_type
 
     return merged
@@ -162,13 +198,20 @@ def merge_subevent(
 def event_type(data: Mapping[str, Any], key: str) -> str | None:
     """Return the payload's event type when present and well-formed.
 
+    [hardened-fork] R-02: the value must also match :data:`EVENT_TYPE_PATTERN`.
+    0.1.4 accepted any identifier-shaped string, so ``"None"`` - the
+    coordinator's private signal - could be named by a payload.
+
     Returns ``None`` rather than the string ``"None"`` that upstream used as a
     default. That default was not inert: it produced a dispatcher signal named
     ``signal-netatmo-webhook-None``, which the coordinator subscribes to for
     genuine webhook activation notices, so an event with no type reached the
     coordinator's ``event["data"]["push_type"]`` lookup and raised ``KeyError``.
     """
-    return identifier(data, key)
+    value = identifier(data, key)
+    if value is None or EVENT_TYPE_PATTERN.fullmatch(value) is None:
+        return None
+    return value
 
 
 def has_required(data: Mapping[str, Any], *keys: str) -> bool:
@@ -228,3 +271,88 @@ def redacted_summary(
     fields = ",".join(present) if present else "none"
     keys = len(data) if isinstance(data, Mapping) else 0
     return f"event_type={event_name or 'missing'} ids_present={fields} keys={keys}"
+
+
+def _reject_constant(name: str) -> Any:
+    """Refuse the non-standard JSON constants ``NaN`` and ``Infinity``."""
+    raise ValueError(f"non-standard JSON constant {name}")
+
+
+def within_depth(value: Any, limit: int = MAX_NESTING_DEPTH) -> bool:
+    """Return whether ``value`` nests no deeper than ``limit`` containers.
+
+    Iterative, so it cannot itself be driven into a ``RecursionError`` by the
+    input it is checking.
+    """
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        current, depth = stack.pop()
+        if isinstance(current, dict):
+            children: Collection[Any] = current.values()
+        elif isinstance(current, list):
+            children = current
+        else:
+            continue
+        if depth > limit:
+            return False
+        stack.extend((child, depth + 1) for child in children)
+    return True
+
+
+def parse_body(text: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Decode an inbound webhook body into a bounded JSON object.
+
+    Returns ``(payload, None)`` on success and ``(None, reason)`` otherwise,
+    where ``reason`` is a short fixed string that is safe to log - it never
+    echoes the input.
+
+    [hardened-fork] R-04. Total over every input: it never raises.
+
+    * Size is checked before parsing, so an oversized body costs nothing.
+    * ``RecursionError`` is caught alongside ``ValueError``. Python's parser
+      raises it, not ``ValueError``, on bodies nested past ~1000 levels.
+    * Depth is checked after parsing. Bodies the parser accepts can still be
+      too deep for the recorder's encoder, which would then fail on every
+      event it tried to store.
+    * ``NaN`` and ``Infinity`` are refused; they are not JSON, and they make
+      a published event unserialisable for strict encoders downstream.
+    """
+    if not isinstance(text, str):
+        return None, "not text"
+    if len(text) > MAX_BODY_CHARACTERS:
+        return None, "body too large"
+    try:
+        raw = json.loads(text, parse_constant=_reject_constant)
+    except ValueError, RecursionError:
+        return None, "not valid JSON"
+    payload = as_mapping(raw)
+    if payload is None:
+        return None, f"non-object root ({type(raw).__name__})"
+    if not within_depth(payload):
+        return None, "nested too deeply"
+    return payload, None
+
+
+def control_message(
+    data: Mapping[str, Any], accepted_push_types: Collection[str]
+) -> str | None:
+    """Return the push type of a Netatmo control message, else ``None``.
+
+    [hardened-fork] R-01. Netatmo sends a few messages that are not events
+    and therefore carry no ``event_type``: the notice that a webhook has been
+    activated, and the notice that a camera has reconnected. Upstream routed
+    every type-less payload to the coordinator; 0.1.4 dropped every type-less
+    payload (C-8), which dropped these too, so the webhook was never marked
+    active.
+
+    A payload is a control message only when it has no ``event_type`` at all
+    *and* names a push type the caller accepts. A payload that has an
+    ``event_type`` is an event, however malformed - it is never reinterpreted
+    as a control message.
+    """
+    if EVENT_TYPE_KEY in data:
+        return None
+    push_type = identifier(data, PUSH_TYPE_KEY)
+    if push_type is None or push_type not in accepted_push_types:
+        return None
+    return push_type

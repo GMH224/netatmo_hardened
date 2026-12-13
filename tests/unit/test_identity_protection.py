@@ -82,15 +82,32 @@ def test_subevent_type_names_the_resulting_event(validate):
     assert merged["event_type"] == "human"
 
 
-def test_subevent_without_a_type_keeps_the_parent_event_type(validate):
+def test_subevent_without_a_type_has_no_event_type(validate):
+    """A member without a type is malformed and must not become an event.
+
+    Changed in 0.1.5 (R-11). Until 0.1.4 such a member inherited the parent's
+    ``outdoor`` type, so each one re-fired the parent event and outdoor-camera
+    automations ran once per malformed member. Netatmo's outdoor sub-events
+    always carry a ``type``.
+    """
     merged = validate.merge_subevent(PARENT, {"id": "x"}, "subevents")
-    assert merged["event_type"] == "outdoor"
+    assert "event_type" not in merged
 
 
 def test_subevent_type_must_itself_be_a_valid_identifier(validate):
-    """A malformed nested type must not become the event name."""
+    """A malformed nested type must not become the event name - or any name."""
     merged = validate.merge_subevent(PARENT, {"type": "human\r\nINJECTED"}, "subevents")
-    assert merged["event_type"] == "outdoor"
+    assert "event_type" not in merged
+
+
+def test_subevent_cannot_set_event_type_directly(validate):
+    """R-11: only the member's ``type`` names it; its own ``event_type`` is ignored."""
+    merged = validate.merge_subevent(
+        PARENT, {"type": "human", "event_type": "smoke"}, "subevents"
+    )
+    assert merged["event_type"] == "human"
+    merged = validate.merge_subevent(PARENT, {"event_type": "smoke"}, "subevents")
+    assert "event_type" not in merged
 
 
 def test_collection_does_not_travel_inside_its_own_members(validate):

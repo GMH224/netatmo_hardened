@@ -10,8 +10,8 @@ skips the homes the rule excludes. Either could be correct in isolation and
 simply not wired in - which would leave the shipped cadence unchanged while
 every unit test passed.
 
-These tests require a real Home Assistant runtime and have not been executed
-in the authoring environment - see docs/VERIFICATION_REPORT.md.
+These tests require a real Home Assistant runtime. First executed in 0.1.5,
+against Home Assistant 2026.12.2 - see docs/VERIFICATION_REPORT.md.
 """
 
 from __future__ import annotations

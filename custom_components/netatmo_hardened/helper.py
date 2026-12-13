@@ -10,7 +10,7 @@ logged it.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Container, Iterable, Mapping
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -104,13 +104,23 @@ def build_event_index(
         data["media_url"] = media_url_for(video_id)
 
         key = getattr(event, "entity_id", None) or data.get("entity_id")
-        if key is None:
-            # No stable id: fall back to the timestamp, but keep both events by
-            # suffixing collisions rather than overwriting.
-            key = str(data.get("event_time", len(index)))
-            if key in index:
-                key = f"{key}-{len(index)}"
-        index[str(key)] = data
+        if isinstance(key, (str, int)) and not isinstance(key, bool) and str(key):
+            key = str(key)
+        else:
+            # No usable id: fall back to the timestamp, keeping every event.
+            #
+            # [hardened-fork] R-12, found by fuzzing. 0.1.4 treated an empty
+            # string as an id, so two id-less events both landed on "" and the
+            # second overwrote the first; and its collision suffix was not
+            # itself checked, so "5-1" could still collide. Fallback keys now
+            # carry an "@" - which a Netatmo id (hex) never contains, so they
+            # cannot collide with a real id either - and are made unique.
+            base = f"@{data.get('event_time')}"
+            key, suffix = base, 0
+            while key in index:
+                suffix += 1
+                key = f"{base}-{suffix}"
+        index[key] = data
 
     return index
 
@@ -195,6 +205,125 @@ def webhook_failure_is_permanent(
     return status in PERMANENT_WEBHOOK_FAILURE_STATUSES
 
 
+# [hardened-fork] R-07. Bounds on a server-supplied backoff. Below the floor a
+# misbehaving or hostile response drives a tight registration loop against a
+# rate-limited account; above the ceiling a single bad header would stop
+# push events for days.
+RETRY_DELAY_FLOOR_SECONDS = 30
+RETRY_DELAY_CEILING_SECONDS = 3600
+
+
+def bounded_retry_delay(
+    retry_after: Any, attempt: int, schedule: Sequence[float]
+) -> float:
+    """Return the delay before registration attempt ``attempt + 1``.
+
+    A server-supplied ``retry_after`` is honoured, clamped to
+    [:data:`RETRY_DELAY_FLOOR_SECONDS`, :data:`RETRY_DELAY_CEILING_SECONDS`].
+    Otherwise the fixed ``schedule`` applies, its last step repeating.
+    """
+    if (
+        isinstance(retry_after, (int, float))
+        and not isinstance(retry_after, bool)
+        and retry_after > 0
+        and retry_after == retry_after  # NaN
+    ):
+        return float(
+            min(
+                max(retry_after, RETRY_DELAY_FLOOR_SECONDS), RETRY_DELAY_CEILING_SECONDS
+            )
+        )
+    step = schedule[min(max(attempt, 0), len(schedule) - 1)]
+    return float(step)
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics pseudonymisation (0.1.5, finding R-09)
+# ---------------------------------------------------------------------------
+
+# Keys whose values identify a Netatmo home, device, room, module or person.
+IDENTIFIER_KEYS = frozenset(
+    {
+        "id",
+        "home_id",
+        "device_id",
+        "module_id",
+        "room_id",
+        "camera_id",
+        "station_id",
+        "user_id",
+        "person_id",
+        "bridge",
+        "main_device",
+        "module_ids",
+        "modules_bridged",
+    }
+)
+
+
+def pseudonymise_identifiers(data: Any, keys: frozenset[str] = IDENTIFIER_KEYS) -> Any:
+    """Replace every Netatmo identifier in ``data`` with a stable pseudonym.
+
+    [hardened-fork] R-09. Diagnostics are made to be pasted into public bug
+    reports, and Home Assistant's own redaction only blanks whole keys. Home,
+    module and room ids then leaked - the same data removed from this
+    repository's own tests in October 2026.
+
+    Blanking ids would make a report useless, because a bug is usually about
+    *which* module is bridged by *which* station. So each distinct id becomes
+    ``id-1``, ``id-2``... consistently across the whole document: relations
+    survive, values do not.
+
+    Two passes. The first collects every value stored under an identifier
+    key; the second replaces that value wherever it appears - as a value under
+    any key, inside a list, or as a mapping key. The input is the account's
+    API response, which is a few levels deep; it is copied, never mutated.
+    """
+    originals: dict[str, None] = {}  # ordered set
+
+    def _note(value: Any) -> None:
+        if isinstance(value, str) and value:
+            originals.setdefault(value, None)
+
+    stack: list[Any] = [data]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, Mapping):
+            for key, value in current.items():
+                if key in keys:
+                    if isinstance(value, list):
+                        for item in value:
+                            _note(item)
+                    else:
+                        _note(value)
+                stack.append(value)
+        elif isinstance(current, list):
+            stack.extend(current)
+
+    # A pseudonym must never coincide with an original id, or the replacement
+    # would be ambiguous - and an original that happened to read "id-2" would
+    # survive in the output disguised as a pseudonym.
+    found: dict[str, str] = {}
+    counter = 0
+    for original in originals:
+        counter += 1
+        while f"id-{counter}" in originals:
+            counter += 1
+        found[original] = f"id-{counter}"
+
+    def _swap(value: Any) -> Any:
+        return found.get(value, value) if isinstance(value, str) else value
+
+    def _rebuild(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {_swap(k): _rebuild(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [_rebuild(item) for item in value]
+        return _swap(value)
+
+    return _rebuild(data)
+
+
 def command_failed(result: Any) -> bool:
     """Return whether a pyatmo control call reported failure.
 
@@ -231,6 +360,54 @@ class NetatmoArea:
     mode: str
     show_on_map: bool
     uuid: UUID = field(default_factory=uuid4)
+
+
+_AREA_FIELD_TYPES: dict[str, tuple[type, ...]] = {
+    "area_name": (str,),
+    "lat_ne": (int, float),
+    "lon_ne": (int, float),
+    "lat_sw": (int, float),
+    "lon_sw": (int, float),
+    "mode": (str,),
+    "show_on_map": (bool,),
+}
+
+
+def _has_type(value: Any, kinds: tuple[type, ...]) -> bool:
+    """``isinstance``, except that a bool is not accepted as a number."""
+    if isinstance(value, bool) and bool not in kinds:
+        return False
+    return isinstance(value, kinds)
+
+
+def areas_from_options(raw_areas: Any) -> tuple[list[NetatmoArea], list[str]]:
+    """Build the configured public weather areas, skipping malformed ones.
+
+    Returns ``(areas, skipped_names)``.
+
+    [hardened-fork] R-10. The sensor platform built every area with
+    ``NetatmoArea(**stored)``. One stored area missing a field raised
+    ``TypeError`` inside platform setup, which took down *every* sensor of the
+    integration - the indoor climate and weather station included - over a
+    public-weather option. A malformed area is now skipped and named, and the
+    rest of the platform loads.
+    """
+    if not isinstance(raw_areas, Mapping):
+        return [], []
+    areas: list[NetatmoArea] = []
+    skipped: list[str] = []
+    for name, stored in raw_areas.items():
+        if not isinstance(stored, Mapping) or not all(
+            _has_type(stored.get(key), kinds)
+            for key, kinds in _AREA_FIELD_TYPES.items()
+        ):
+            skipped.append(str(name))
+            continue
+        try:
+            areas.append(NetatmoArea(**stored))
+        except TypeError, ValueError:
+            skipped.append(str(name))
+    return areas, skipped
 
 
 # ---------------------------------------------------------------------------

@@ -33,7 +33,9 @@ Two rules govern everything here:
 
 from __future__ import annotations
 
+import re
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -130,8 +132,42 @@ def classify_status(status: Any) -> str:
     return ERROR_UNKNOWN
 
 
-def redact_error_message(message: Any, limit: int = MAX_ERROR_MESSAGE_LENGTH) -> str:
+# [hardened-fork] R-05. Any http(s) URL. Its host is kept, because "which
+# service failed" is the useful part of an error; its path and query are
+# dropped, because that is where callback ids and tokens live. Netatmo's own
+# API URLs are kept whole: they never carry a credential and they say which
+# endpoint failed.
+#
+# No word boundary is required before the scheme - "url=https://..." and
+# "xhttps://..." are both URLs to redact - and the host stops at "?" and "#",
+# so a query string directly after the host is treated as path, not as host.
+_URL_PATTERN: Final = re.compile(r"(?i)(https?://)([^/?#\s'\"<>()]+)([^\s'\"<>()]*)")
+_KEEP_URL_HOST_SUFFIXES: Final = ("netatmo.com", "netatmo.net")
+_SHORTEST_SECRET: Final = 8
+
+
+def _redact_url(match: re.Match[str]) -> str:
+    scheme, host, rest = match.group(1), match.group(2), match.group(3)
+    bare_host = host.rsplit("@", 1)[-1].split(":", 1)[0].lower()
+    if "@" not in host and bare_host.endswith(_KEEP_URL_HOST_SUFFIXES):
+        return match.group(0)
+    return (
+        f"{scheme}{bare_host}/<redacted>"
+        if rest or "@" in host
+        else f"{scheme}{bare_host}"
+    )
+
+
+def redact_error_message(
+    message: Any,
+    limit: int = MAX_ERROR_MESSAGE_LENGTH,
+    *,
+    secrets: Iterable[Any] = (),
+) -> str:
     """Return an error message safe to publish as an entity state.
+
+    Used for entity states (``limit`` 255) and, since 0.1.5, for every log
+    line and repair issue that quotes a webhook-related error.
 
     Three separate hazards, all of which have bitten this integration before:
 
@@ -145,7 +181,28 @@ def redact_error_message(message: Any, limit: int = MAX_ERROR_MESSAGE_LENGTH) ->
     * **Control characters.** Defect E-009 was control characters in
       identifiers; the same reasoning applies to a value rendered in a UI.
     """
-    text = str(message) if message is not None else ""
+    # [hardened-fork] R-05. Total: no input may raise. Some exceptions cannot
+    # render themselves - aiohttp's ClientConnectorError built without its
+    # connection key raises inside ``__str__`` - and this now runs inside
+    # unload's error handler, where an escaping exception aborts the unload
+    # (defect C-4). Fall back to the exception's type name.
+    try:
+        text = str(message) if message is not None else ""
+    except Exception:
+        text = f"<{type(message).__name__}>"
+
+    # [hardened-fork] R-05. Values the caller knows to be secret - the webhook
+    # id, the cloudhook URL - are removed wherever they appear, in whatever
+    # form, before any pattern runs. Very short values are ignored: replacing
+    # every "a" in a message would destroy it without protecting anything.
+    for secret in secrets:
+        if isinstance(secret, str) and len(secret) >= _SHORTEST_SECRET:
+            text = text.replace(secret, "<redacted>")
+
+    # [hardened-fork] R-05. 0.1.4 recognised only "/api/webhook/", so a Home
+    # Assistant Cloud address (https://hooks.nabu.casa/<token>) - which is a
+    # bearer credential with no such path - passed through untouched.
+    text = _URL_PATTERN.sub(_redact_url, text)
 
     # Strip anything resembling a webhook callback URL, including the id.
     #

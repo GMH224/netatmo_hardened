@@ -76,7 +76,7 @@ from .entity import (
     NetatmoWeatherModuleEntity,
     room_device_info,
 )
-from .helper import NetatmoArea
+from .helper import NetatmoArea, areas_from_options
 from .telemetry import (
     ERROR_TYPES,
     FAILURE_RATIO_WINDOW_SECONDS,
@@ -602,9 +602,15 @@ async def async_setup_entry(
         }
 
         new_entities: list[NetatmoPublicSensor] = []
-        for area in [
-            NetatmoArea(**i) for i in entry.options.get(CONF_WEATHER_AREAS, {}).values()
-        ]:
+        # [hardened-fork] R-10. A malformed stored area is skipped, not fatal.
+        areas, skipped = areas_from_options(entry.options.get(CONF_WEATHER_AREAS))
+        for name in skipped:
+            _LOGGER.warning(
+                "Ignoring public weather area %r: its stored settings are "
+                "incomplete. Remove and re-add it in the integration options",
+                name,
+            )
+        for area in areas:
             signal_name = f"{PUBLIC}-{area.uuid}"
 
             if area.area_name in entities:

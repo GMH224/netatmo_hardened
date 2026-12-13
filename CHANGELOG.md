@@ -4,6 +4,88 @@ All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-13
+
+Security review of the fork's own code, the first execution of the
+integration test suite, and fuzzing of every trust boundary. **Minimum Home
+Assistant is now 2026.12.**
+
+Full analysis: [`docs/AUDIT_0.1.5.md`](docs/AUDIT_0.1.5.md).
+Release record: [`docs/RELEASE_0.1.5.md`](docs/RELEASE_0.1.5.md).
+
+### Fixed
+
+- **Netatmo's "webhook activated" notice was discarded** (R-01). It has no
+  `event_type`, and 0.1.0's fix for C-8 dropped every payload without one, so
+  the webhook was never marked active: camera floodlights stayed unavailable
+  and diagnostics always reported `webhook_registered: false`. The camera
+  reconnect notice was dropped the same way. Both are now recognised as
+  control messages.
+- **A payload could reach the coordinator's private signal** (R-02). Any
+  string was accepted as an event type, including `"None"`, the name of the
+  coordinator's activation signal. Event types must now be lower-case
+  snake_case of at most 64 characters, and control messages travel on a signal
+  no payload can name. `SECURITY.md` had described an allowlist that did not
+  exist; it now describes what the code does.
+- **"Handler is already defined!" on Home Assistant Cloud reconnects** (R-03).
+  The code assumed re-registering a webhook replaced it; Home Assistant
+  refuses. Registration is now idempotent, and the 30-second re-registration
+  after a cloud disconnect is cancelled by a reconnect instead of leaking one
+  timer handle per disconnect.
+- **Webhook bodies were unbounded** (R-04). Bodies are now limited to 64 KiB
+  and 10 levels of nesting and decoded by a parser that cannot raise; at most
+  16 nested members per request become events. A body nested deeply enough to
+  break the recorder's encoder is refused. Each discard reason is logged as a
+  warning once, then at debug level.
+- **Home Assistant Cloud webhook addresses were not redacted** (R-05).
+  Redaction recognised only `/api/webhook/`, not `hooks.nabu.casa/<token>`,
+  and registration errors reached the log and a repair issue unredacted. Every
+  non-Netatmo URL in an error now keeps its host and loses its path, and the
+  webhook id and cloudhook URL are removed wherever they appear.
+- **One malformed public weather area took down every sensor** (R-10). It is
+  now skipped with a warning naming it.
+- **A server-supplied retry delay was trusted as given** (R-07); it is now
+  clamped to 30 s – 1 h.
+- Found by fuzzing: a nested camera sub-event could set its own event type
+  past the `type` check (R-11); two camera events with an empty id overwrote
+  each other (R-12); the media browser raised a raw error for the identifiers
+  `/` and `/events` (R-13).
+- Redaction could itself raise on an exception that cannot render itself,
+  inside unload's error handler (found by the integration suite).
+
+### Changed
+
+- **Minimum Home Assistant 2026.12.0** (R-08). 0.1.4 relied on 2026.10
+  behaviour while declaring 2026.9.
+- **The `register_webhook` action refuses when push events are off** (R-06),
+  instead of silently exposing a webhook the operator had turned off.
+- **Diagnostics pseudonymise identifiers** (R-09): home, module, room and
+  person ids become `id-1`, `id-2`, … consistently across the report, and city,
+  country, altitude, time zone, e-mail and weather-area names are redacted.
+- **Event-bus behaviour.** Events whose type is not lower-case snake_case are
+  no longer published. A camera sub-event without a valid `type` no longer
+  re-fires its parent's `outdoor` event. The activation notice is no longer
+  published as a `"None"` event carrying the account e-mail address. If an
+  automation relied on any of these, see [`docs/MIGRATION.md`](docs/MIGRATION.md).
+
+### Security
+
+- CI: every action pinned to a commit SHA, read-only token on every workflow,
+  checkout without persisted credentials, every Python dependency hash-locked
+  (`requirements/`), Dependabot for reviewable pin updates (S-01).
+
+### Tests
+
+- The integration suite ran for the first time, against Home Assistant
+  2026.12.2, and six test-harness defects were fixed (audit §4).
+- 27 reproduction cases for the review findings: 20 failed against 0.1.4
+  and pass now; 7 are regression guards that must keep passing.
+- 23 property-based fuzz tests (Hypothesis) over every pure trust-boundary
+  function, and seeded end-to-end fuzzing of the webhook through Home
+  Assistant's HTTP stack: 300 examples per push, 20,000 weekly.
+- Tier 1 no longer runs on Python 3.11–3.13: the source uses Python 3.14
+  syntax, and Home Assistant 2026.12 requires 3.14.2.
+
 ## [0.1.4] - 2026-09-22
 
 Cuts API traffic on the reference account from **210 calls an hour to 46**.

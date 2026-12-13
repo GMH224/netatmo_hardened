@@ -187,6 +187,9 @@
     },
     "command_rejected": {
       "message": "Netatmo rejected the request to {action} {device}. The device state has not been changed."
+    },
+    "push_events_disabled": {
+      "message": "Push events are turned off in the Netatmo integration options, so no webhook is registered. Turn on push events in the integration options instead of calling this action."
     }
   },
   "issues": {

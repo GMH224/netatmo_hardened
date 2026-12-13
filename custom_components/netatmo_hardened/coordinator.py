@@ -60,6 +60,7 @@ from .const import (
     NETATMO_CREATE_WEATHER_BINARY_SENSOR,
     NETATMO_CREATE_WEATHER_SENSOR,
     PLATFORMS,
+    SIGNAL_WEBHOOK_CONTROL,
     WEBHOOK_ACTIVATION,
     WEBHOOK_DEACTIVATION,
     WEBHOOK_PUSH_TYPE,
@@ -265,6 +266,8 @@ class NetatmoDataHandler:
         self.publisher: dict[str, NetatmoPublisher] = {}
         self._queue: deque = deque()
         self._webhook: bool = False
+        # Discard reasons already logged as a warning this runtime (R-04).
+        self.webhook_discards_logged: set[str] = set()
         if config_entry.data["auth_implementation"] == cloud.DOMAIN:
             self._interval_factor = CLOUD_FACTOR
             self._rate_limit = CLOUD_LIMIT
@@ -343,7 +346,7 @@ class NetatmoDataHandler:
         self.config_entry.async_on_unload(
             async_dispatcher_connect(
                 self.hass,
-                f"signal-{DOMAIN}-webhook-None",
+                SIGNAL_WEBHOOK_CONTROL,
                 self.handle_event,
             )
         )
@@ -489,9 +492,14 @@ class NetatmoDataHandler:
         self._queue.rotate(-(self._queue.index(self.publisher[signal_name])))
 
     async def handle_event(self, event: dict) -> None:
-        """Handle webhook activation events.
+        """Handle webhook control messages: activation, deactivation, reconnect.
 
-        [hardened-fork] Upstream indexed ``event["data"][WEBHOOK_PUSH_TYPE]``
+        [hardened-fork] Since 0.1.5 this listens on a dedicated control signal
+        that no payload can name (R-01, R-02). The webhook delivers Netatmo's
+        activation and camera-reconnect notices here; deactivation is only
+        ever raised locally, by ``async_unregister_webhook``.
+
+        Upstream indexed ``event["data"][WEBHOOK_PUSH_TYPE]``
         three times without checking either key. The webhook path defaulted a
         missing event type to the string ``"None"``, which is exactly the
         dispatcher signal this handler subscribes to, so any payload lacking an

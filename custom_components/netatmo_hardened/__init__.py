@@ -29,7 +29,6 @@ from homeassistant.helpers.config_entry_oauth2_flow import (
 )
 from homeassistant.helpers.device_registry import AnyDeviceEntry, DeviceEntry
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.typing import ConfigType
 
@@ -45,11 +44,14 @@ from .const import (
 from .coordinator import NetatmoConfigEntry, NetatmoDataHandler
 from .services import async_setup_services
 from .webhook import (
+    CLOUD_REREGISTER_DELAY,
     RECOVERABLE_ERRORS,
     async_cancel_webhook_retry,
     async_register_webhook,
     async_remove_stop_listener,
+    async_schedule_registration,
     async_unregister_webhook,
+    redacted_error,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -158,12 +160,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: NetatmoConfigEntry) -> b
         await async_unregister_webhook(hass, entry)
 
     async def manage_cloudhook(state: cloud.CloudConnectionState) -> None:
+        # [hardened-fork] R-03. 0.1.4 scheduled a re-registration 30 s after
+        # every disconnect and never cancelled it, so a reconnect inside that
+        # window registered twice ("Handler is already defined!"), and each
+        # disconnect appended a cleanup handle to the entry that was never
+        # removed. The delayed registration now lives in the entry's single
+        # retry slot: a reconnect registers at once and cancels it, and
+        # unload cancels it.
         if state is cloud.CloudConnectionState.CLOUD_CONNECTED:
             await register_webhook()
 
-        if state is cloud.CloudConnectionState.CLOUD_DISCONNECTED:
+        elif state is cloud.CloudConnectionState.CLOUD_DISCONNECTED:
             await unregister_webhook()
-            entry.async_on_unload(async_call_later(hass, 30, register_webhook))
+            async_schedule_registration(hass, entry, CLOUD_REREGISTER_DELAY)
 
     # [hardened-fork] Push events are opt-in (0.1.2).
     #
@@ -287,7 +296,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: NetatmoConfigEntry) -> 
         try:
             await entry.runtime_data.auth.async_dropwebhook()
         except RECOVERABLE_ERRORS as err:
-            _LOGGER.debug("Could not drop the Netatmo webhook on unload: %s", err)
+            _LOGGER.debug(
+                "Could not drop the Netatmo webhook on unload: %s",
+                redacted_error(err, entry),
+            )
         _LOGGER.debug("Unregistered Netatmo webhook")
 
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)

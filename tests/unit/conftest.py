@@ -16,11 +16,28 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
+
+# Hypothesis search depth for the fuzz tests (tests/unit/test_fuzz.py). The
+# fuzz module is skipped when Hypothesis is absent, so this is optional too.
+try:
+    from hypothesis import HealthCheck, settings
+except ImportError:  # pragma: no cover - tier 1 runs with pytest alone
+    pass
+else:
+    settings.register_profile("ci", max_examples=300, deadline=None)
+    settings.register_profile(
+        "long",
+        max_examples=20_000,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "ci"))
 
 COMPONENT_DIR = (
     Path(__file__).resolve().parents[2] / "custom_components" / "netatmo_hardened"

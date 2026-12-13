@@ -1,0 +1,3 @@
+# Tier 1 (pure logic + property-based fuzzing). No Home Assistant.
+pytest==9.0.3
+hypothesis==6.173.2

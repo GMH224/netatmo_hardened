@@ -1,0 +1,6 @@
+# The newest harness (0.13.375) pins Home Assistant 2026.10.4 and that
+# release's own dependency versions. These overrides lift it to the declared
+# minimum; tests/integration/run_tier2.py bridges the two API differences.
+homeassistant==2026.12.2
+SQLAlchemy==2.1.9
+aiohasupervisor==0.11.0

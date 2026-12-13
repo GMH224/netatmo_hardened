@@ -72,7 +72,7 @@ def test_hacs_floor_is_not_below_the_supported_baseline(repo_root):
     """
     hacs = json.loads((repo_root / "hacs.json").read_text(encoding="utf-8"))
     major, minor, _ = (int(part) for part in hacs["homeassistant"].split("."))
-    assert (major, minor) >= (2026, 9), hacs["homeassistant"]
+    assert (major, minor) >= (2026, 12), hacs["homeassistant"]
 
 
 def test_runtime_translation_file_is_shipped(component_dir):

@@ -87,7 +87,27 @@ rejection, no exception, no partial entity mutation.
 | Wrong member type | `{"persons": ["x"]}`, `{"persons": [null]}`, `{"persons": [123]}` |
 | Unknown home | known event + random home id |
 | Wrong nested type | `{"home": "not-an-object"}`, `{"subevents": "not-a-list"}` |
-| Oversized collection | 5 000 members → bounded to 256 |
+| Oversized collection | 5 000 members → bounded to 256; nested members published as events → bounded to 16 (0.1.5) |
+| Forged internal signal (0.1.5) | `{"event_type": "None", "push_type": "webhook_activation"}` |
+| Malformed event type (0.1.5) | `"Evil Type"`, `"movement\n"`, `"MOVEMENT"`, `"signal-x"`, 65+ characters |
+| Remote deactivation (0.1.5) | `{"push_type": "webhook_deactivation"}` |
+| Pathological body (0.1.5) | 100 000-deep nesting; 300-deep nesting; 200 KB padding; `NaN`; invalid UTF-8; truncated JSON |
+| Member overriding type (0.1.5) | `{"subevents": [{"event_type": "smoke"}]}` |
+
+### 3a. Property-based and end-to-end fuzzing (0.1.5)
+
+The corpus above is fixed. Since 0.1.5 it is complemented by search:
+
+* `tests/unit/test_fuzz.py` — 23 Hypothesis properties over every pure
+  trust-boundary function (`event_validation`, `telemetry`, `helper`).
+* `tests/integration/test_fuzz_webhook.py` — seeded random bodies through
+  `/api/webhook/<id>` on a real Home Assistant, plus a property over media
+  identifiers. A failure prints `FUZZ_SEED` and the iteration for replay.
+
+| Run | Hypothesis examples per property | Webhook bodies |
+| --- | ---: | ---: |
+| Every push (`HYPOTHESIS_PROFILE=ci`) | 300 | 300 |
+| Weekly schedule (`HYPOTHESIS_PROFILE=long`) | 20 000 | 20 000 |
 
 The corpus originates from the supplied external audit's appendix C.5, which
 was the strongest part of that report and is adopted here substantially intact.

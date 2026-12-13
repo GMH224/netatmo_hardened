@@ -41,8 +41,18 @@ async def _register_webhook(call: ServiceCall) -> None:
     """Handle the deprecated register_webhook action."""
     _deprecate(call.hass, SERVICE_REGISTER_WEBHOOK)
     entry = _get_loaded_entry(call.hass)
-    # Drop any existing registration first so re-registering an already-active
-    # webhook does not raise "Handler is already defined!".
+    # [hardened-fork] R-06. Push events are opt-in, and an operator who left
+    # them off has decided not to expose a webhook to the internet. 0.1.4
+    # registered one anyway when this action was called - by any user or
+    # automation allowed to call actions - with no option change and nothing
+    # on the integration page to show it.
+    if not entry.runtime_data.webhook_expected:
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="push_events_disabled",
+        )
+    # Registration is idempotent since 0.1.5 (R-03); dropping the existing
+    # registration first still refreshes it at Netatmo.
     await async_unregister_webhook(call.hass, entry)
     await async_register_webhook(call.hass, entry)
 

@@ -49,6 +49,7 @@ from pyatmo.exceptions import ApiTooManyRequestError
 
 from . import event_validation as validate
 from .const import (
+    ACCEPTED_CONTROL_PUSH_TYPES,
     ATTR_EVENT_TYPE,
     ATTR_FACE_URL,
     ATTR_HOME_ID,
@@ -61,11 +62,13 @@ from .const import (
     EVENT_TYPE_THERM_MODE,
     ISSUE_WEBHOOK_REJECTED,
     NETATMO_EVENT,
+    SIGNAL_WEBHOOK_CONTROL,
     WEBHOOK_DEACTIVATION,
     WEBHOOK_PUSH_TYPE,
 )
 from .coordinator import NetatmoConfigEntry, NetatmoDataHandler
-from .helper import webhook_failure_is_permanent
+from .helper import bounded_retry_delay, webhook_failure_is_permanent
+from .telemetry import redact_error_message
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -87,6 +90,12 @@ SUBEVENT_COLLECTION = {EVENT_TYPE_OUTDOOR: "subevents"}
 # the final interval, so the webhook self-heals without the user intervening.
 WEBHOOK_RETRY_DELAYS = [30, 120, 600, 900]
 
+# Delay before re-registering after a Home Assistant Cloud disconnect.
+CLOUD_REREGISTER_DELAY = 30
+
+# Length limit for a webhook error quoted in a log line or repair issue.
+MAX_LOGGED_ERROR_LENGTH = 500
+
 # Failures that justify another attempt. Upstream caught only ``pyatmo.ApiError``
 # and ``TimeoutError``, and only around the final API call, so a transport-level
 # failure or a cloudhook outage escaped the recovery path entirely (defect C-6).
@@ -106,21 +115,6 @@ async def async_handle_webhook(
     This runs on attacker-reachable input. Nothing below may raise on a
     malformed body: the contract is "drop the event, log once, return".
     """
-    try:
-        raw = await request.json()
-    except (ValueError, aiohttp.ClientError) as err:
-        _LOGGER.warning("Discarding Netatmo webhook with unreadable body: %s", err)
-        return
-
-    data = validate.as_mapping(raw)
-    if data is None:
-        # Valid JSON, wrong shape: a list, string, number, bool or null.
-        _LOGGER.warning(
-            "Discarding Netatmo webhook payload with non-object root (%s)",
-            type(raw).__name__,
-        )
-        return
-
     entry = next(
         (
             entry
@@ -133,12 +127,52 @@ async def async_handle_webhook(
         return
     data_handler = entry.runtime_data
 
+    # [hardened-fork] R-04. The body is decoded here, under explicit bounds,
+    # rather than by ``request.json()``: a declared length over the limit is
+    # refused before reading, and the decoder never raises (see
+    # validate.parse_body). Home Assistant Cloud delivers cloudhooks as a
+    # MockRequest, which offers ``text()`` but not every StreamReader method,
+    # so nothing beyond ``content_length`` and ``text()`` is relied on.
+    declared = getattr(request, "content_length", None)
+    if isinstance(declared, int) and declared > validate.MAX_BODY_CHARACTERS * 4:
+        _discard(data_handler, "body too large")
+        return
+    try:
+        text = await request.text()
+    except ValueError, aiohttp.ClientError:
+        # UnicodeDecodeError is a ValueError.
+        _discard(data_handler, "body is not text")
+        return
+
+    data, reason = validate.parse_body(text)
+    if data is None:
+        _discard(data_handler, reason or "unreadable")
+        return
+
+    # [hardened-fork] R-01. Netatmo's own control messages - "webhook
+    # activated", "camera reconnected" - carry no event_type. 0.1.4 dropped
+    # them with every other type-less payload, so the webhook was never
+    # marked active. They go to the coordinator on a signal of their own,
+    # with nothing but the push type: the activation notice carries the
+    # account e-mail address, which upstream republished on the event bus.
+    if (
+        push_type := validate.control_message(data, ACCEPTED_CONTROL_PUSH_TYPES)
+    ) is not None:
+        _LOGGER.debug("Netatmo webhook control message: %s", push_type)
+        async_dispatcher_send(
+            hass,
+            SIGNAL_WEBHOOK_CONTROL,
+            {"type": None, "data": {WEBHOOK_PUSH_TYPE: push_type}},
+        )
+        return
+
     event_name = validate.event_type(data, ATTR_EVENT_TYPE)
     if event_name is None:
         # Upstream defaulted this to the string "None", which collided with the
         # coordinator's own activation signal and reached a bare
-        # ``event["data"]["push_type"]`` lookup (defect C-8).
-        _LOGGER.debug("Discarding Netatmo webhook event without a type")
+        # ``event["data"]["push_type"]`` lookup (defect C-8). Since 0.1.5 the
+        # type must also be well-formed (R-02), so "None" itself is refused.
+        _LOGGER.debug("Discarding Netatmo webhook event without a valid type")
         return
 
     _LOGGER.debug("Netatmo webhook: %s", validate.redacted_summary(data, event_name))
@@ -148,7 +182,9 @@ async def async_handle_webhook(
 
         collection_key = SUBEVENT_COLLECTION.get(event_name)
         if collection_key is not None:
-            for subevent in validate.mapping_members(data.get(collection_key)):
+            for subevent in validate.mapping_members(
+                data.get(collection_key), limit=validate.MAX_FANOUT
+            ):
                 # Identity comes from the parent envelope only; see
                 # validate.merge_subevent for why (defect E-003).
                 async_evaluate_event(
@@ -158,6 +194,26 @@ async def async_handle_webhook(
         return
 
     async_evaluate_event(data_handler, data)
+
+
+def _discard(data_handler: NetatmoDataHandler, reason: str) -> None:
+    """Log a discarded webhook body: once as a warning per reason, then quietly.
+
+    [hardened-fork] R-04. Whoever holds the webhook id can send malformed
+    bodies at any rate. A warning per request would let them fill the log and
+    bury everything else in it; no warning at all would hide the attempt from
+    the operator. The first occurrence of each reason is a warning, repeats
+    are debug, and the set resets with the integration.
+    """
+    if reason in data_handler.webhook_discards_logged:
+        _LOGGER.debug("Discarding Netatmo webhook: %s", reason)
+        return
+    data_handler.webhook_discards_logged.add(reason)
+    _LOGGER.warning(
+        "Discarding Netatmo webhook: %s (further occurrences are logged at "
+        "debug level)",
+        reason,
+    )
 
 
 def async_evaluate_event(
@@ -183,7 +239,9 @@ def async_evaluate_event(
 
     home_persons = data_handler.persons[event_data[ATTR_HOME_ID]]
 
-    for person in validate.mapping_members(event_data.get(ATTR_PERSONS)):
+    for person in validate.mapping_members(
+        event_data.get(ATTR_PERSONS), limit=validate.MAX_FANOUT
+    ):
         person_id = validate.identifier(person, ATTR_ID)
         if person_id is None:
             # [hardened-fork] A person event without a person is not a person
@@ -259,8 +317,8 @@ async def async_unregister_webhook(
 
     async_dispatcher_send(
         hass,
-        f"signal-{DOMAIN}-webhook-None",
-        {"type": "None", "data": {WEBHOOK_PUSH_TYPE: WEBHOOK_DEACTIVATION}},
+        SIGNAL_WEBHOOK_CONTROL,
+        {"type": None, "data": {WEBHOOK_PUSH_TYPE: WEBHOOK_DEACTIVATION}},
     )
     webhook_unregister(hass, entry.data[CONF_WEBHOOK_ID])
 
@@ -269,7 +327,9 @@ async def async_unregister_webhook(
     except RECOVERABLE_ERRORS as err:
         # The remote registration may survive; Netatmo replaces it on the next
         # successful addwebhook, so a failure here is recorded and tolerated.
-        _LOGGER.debug("Could not drop the Netatmo webhook: %s", err)
+        _LOGGER.debug(
+            "Could not drop the Netatmo webhook: %s", redacted_error(err, entry)
+        )
 
 
 def async_cancel_webhook_retry(entry: NetatmoConfigEntry) -> None:
@@ -330,7 +390,14 @@ async def async_register_webhook(
             )
             return
 
-        # Re-registering the same id replaces the handler, so retries are safe.
+        # [hardened-fork] R-03. Home Assistant does NOT replace a handler on
+        # re-registration: ``webhook.async_register`` raises
+        # ``ValueError("Handler is already defined!")`` for an id it already
+        # has. 0.1.4 assumed the opposite, so every second registration - a
+        # cloud reconnect, the deprecated register action, a retry after a
+        # partial success - raised. Unregistering first is a no-op when the
+        # id is absent, which makes registration idempotent.
+        webhook_unregister(hass, webhook_id)
         webhook_register(hass, DOMAIN, "Netatmo", webhook_id, async_handle_webhook)
         registered_locally = True
 
@@ -352,11 +419,14 @@ async def async_register_webhook(
         if webhook_failure_is_permanent(
             getattr(err, "status", None), throttled=throttled
         ):
+            # [hardened-fork] R-05. Errors here quote the URL being registered,
+            # which contains the webhook id - a bearer credential.
+            safe_error = redacted_error(err, entry)
             _LOGGER.error(
                 "Netatmo rejected the webhook registration and retrying cannot "
                 "help: %s. Push events are unavailable until this is resolved; "
                 "polling is unaffected",
-                err,
+                safe_error,
             )
             ir.async_create_issue(
                 hass,
@@ -365,7 +435,7 @@ async def async_register_webhook(
                 is_fixable=False,
                 severity=ir.IssueSeverity.WARNING,
                 translation_key=ISSUE_WEBHOOK_REJECTED,
-                translation_placeholders={"error": str(err)},
+                translation_placeholders={"error": safe_error},
             )
             return
 
@@ -373,23 +443,11 @@ async def async_register_webhook(
         _LOGGER.warning(
             "Netatmo webhook registration failed (%s). Retrying in %s seconds "
             "(attempt %s)",
-            err,
+            redacted_error(err, entry),
             delay,
             _retry + 1,
         )
-
-        async def _retry_registration(_now: Any = None) -> None:
-            data_handler.webhook_retry_cancel = None
-            if entry.state is not ConfigEntryState.LOADED:
-                return
-            await async_register_webhook(hass, entry, _retry=_retry + 1)
-
-        # Exactly one pending retry per entry. Upstream pushed every cancel
-        # handle onto ``entry.async_on_unload``, which never prunes, so an
-        # entry that retried for days accumulated thousands of them (C-12).
-        data_handler.webhook_retry_cancel = async_call_later(
-            hass, delay, _retry_registration
-        )
+        async_schedule_registration(hass, entry, delay, attempt=_retry + 1)
         return
 
     # [hardened-fork] The webhook URL contains the webhook id, which Home
@@ -403,12 +461,54 @@ async def async_register_webhook(
 
 
 def _retry_delay(err: Exception, attempt: int) -> float:
-    """Return the delay before the next attempt, honouring server backoff."""
-    retry_after = getattr(err, "retry_after", None)
-    if isinstance(retry_after, (int, float)) and retry_after > 0:
-        # Netatmo told us when to come back; respect it rather than hammering.
-        return float(retry_after)
-    return WEBHOOK_RETRY_DELAYS[min(attempt, len(WEBHOOK_RETRY_DELAYS) - 1)]
+    """Return the delay before the next attempt, honouring server backoff.
+
+    [hardened-fork] R-07. A server-supplied ``retry_after`` is clamped; 0.1.4
+    trusted it as given, so a tiny value meant a tight loop and a huge one
+    meant push events never came back.
+    """
+    return bounded_retry_delay(
+        getattr(err, "retry_after", None), attempt, WEBHOOK_RETRY_DELAYS
+    )
+
+
+def redacted_error(err: Any, entry: NetatmoConfigEntry) -> str:
+    """Return ``err`` as text safe to log or show, with webhook secrets removed."""
+    return redact_error_message(
+        err,
+        MAX_LOGGED_ERROR_LENGTH,
+        secrets=(
+            entry.data.get(CONF_WEBHOOK_ID),
+            entry.data.get(CONF_CLOUDHOOK_URL),
+        ),
+    )
+
+
+def async_schedule_registration(
+    hass: HomeAssistant, entry: NetatmoConfigEntry, delay: float, attempt: int = 0
+) -> None:
+    """Register the webhook after ``delay`` seconds, replacing any pending attempt.
+
+    Exactly one pending registration exists per entry, in
+    ``webhook_retry_cancel``. Upstream pushed every cancel handle onto
+    ``entry.async_on_unload``, which never prunes, so an entry that retried
+    for days accumulated thousands of them (C-12). 0.1.4 fixed that for
+    retries but not for the cloud-disconnect path in ``__init__.py``, which
+    still appended one handle per disconnect and never cancelled the timer on
+    reconnect (R-03). Both paths now share this slot: a reconnect, a manual
+    registration and unload all cancel it through ``async_register_webhook``
+    / ``async_unregister_webhook``.
+    """
+    data_handler = entry.runtime_data
+    async_cancel_webhook_retry(entry)
+
+    async def _register(_now: Any = None) -> None:
+        data_handler.webhook_retry_cancel = None
+        if entry.state is not ConfigEntryState.LOADED:
+            return
+        await async_register_webhook(hass, entry, _retry=attempt)
+
+    data_handler.webhook_retry_cancel = async_call_later(hass, delay, _register)
 
 
 def async_install_stop_listener(hass: HomeAssistant, entry: NetatmoConfigEntry) -> None:

@@ -209,6 +209,21 @@ and telling you what to change. Nothing else is affected.
 
 ---
 
+## Event changes in 0.1.5
+
+Only relevant if an automation listens for `netatmo_hardened_event`.
+
+* **Event types must be lower-case snake_case** (at most 64 characters). Every
+  type Netatmo is known to send — camera, thermostat, smoke and CO detector
+  events — already is. An automation keyed on anything else never received a
+  genuine Netatmo event.
+* **A camera sub-event without a valid `type` no longer re-fires `outdoor`.**
+  If an automation counted `outdoor` events, it may now see fewer of them:
+  one per real detection instead of one per malformed member.
+* **No `"None"` event on activation.** Upstream published Netatmo's
+  activation notice as an event of type `"None"` carrying the account e-mail
+  address. It is now consumed by the integration and not published.
+
 ## Running both integrations at once
 
 Supported, and useful for a cautious cut-over — but **do not leave both

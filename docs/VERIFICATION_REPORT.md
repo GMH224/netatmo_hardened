@@ -1,8 +1,8 @@
 # Verification Report
 
-**Release:** 0.1.4
-**Date:** 2026-09-22
-**Baseline:** Home Assistant 2026.9, pyatmo 9.9.0, Python 3.14.2
+**Release:** 0.1.5 (§0.1.5 below); §1 onwards is the 0.1.4 record, kept as written
+**Date:** 2026-12-13
+**Baseline:** Home Assistant 2026.12.2, pyatmo 9.9.0, Python 3.14.6
 
 This report states what was actually executed before release, and — equally
 important for an ICS package — what was not. A verification report that claims
@@ -10,6 +10,42 @@ more coverage than it has is worse than no report, because it removes the
 reader's ability to judge residual risk for themselves. The release this one
 replaces asserted `config-flow-test-coverage: done` with no tests in the
 archive at all; that is the failure mode this document exists to prevent.
+
+---
+
+## 0.1.5 — what was executed
+
+Every result below was produced in environments built **only** from the
+hash-locked files in `requirements/` (fresh virtual environments, Python
+3.14.6), so CI installs exactly what was verified.
+
+| Activity | Result | Executed? |
+| --- | --- | --- |
+| `ruff check` | All checks passed | ✅ Yes |
+| `ruff format --check` | 45 files already formatted | ✅ Yes |
+| Compile gate, every `.py` file | 0 syntax errors | ✅ Yes |
+| Tier 1 (268 tests, incl. 23 fuzz properties at 300 examples) | **All passed** | ✅ Yes |
+| Tier 1 fuzzing, long profile (20 000 examples per property) | **23 / 23 passed**, ~30 min | ✅ Yes |
+| **Tier 2 (110 tests) on Home Assistant 2026.12.2** | **109 passed, 1 skipped** (no weather publisher on the fixture account; pre-existing) | ✅ **Yes — first execution of this suite** |
+| Reproduction tests against unchanged 0.1.4 code | 20 of 27 failed, as intended; 7 regression guards passed | ✅ Yes |
+| End-to-end webhook fuzzing | 6 000 bodies over seeds 1, 2, 3: no ERROR logged, no identity forged, every event recorder-serialisable | ✅ Yes |
+| Background-task errors in the tier 2 log | None (`Error doing job`, `Handler is already defined`, unretrieved exceptions) | ✅ Yes |
+| Deprecation warnings from this integration on 2026.12.2 | None | ✅ Yes |
+| Confidentiality leak check (`confidential.md` §4) | Clean | ✅ Yes |
+| `hassfest`, HACS validation | Configured in CI, pinned | ❌ Not executed here |
+| Live deployment on 2026.12 | — | ❌ **No** — see below |
+
+**Not verified, stated explicitly.**
+
+* No live soak on 2026.12. The webhook paths are exercised through Home
+  Assistant's real HTTP stack, but Netatmo itself is mocked: R-01 rests on
+  Netatmo's activation payload as Home Assistant's own Netatmo tests and
+  operator logs show it, not on a delivery observed during this release.
+  `COMMISSIONING.md` applies before unattended use.
+* The tier 2 harness was lifted from Home Assistant 2026.10 to 2026.12 by
+  `tests/integration/run_tier2.py` (two bridges, documented there). A defect
+  in the harness itself on 2026.12 would not be caught.
+* Netatmo's webhook signature is not verified (`AUDIT_0.1.5.md` §6).
 
 ---
 

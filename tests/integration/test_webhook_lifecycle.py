@@ -35,6 +35,9 @@ async def test_registration_retries_after_transient_api_error(
         pyatmo.ApiError("429 Too Many Requests", status=429),
         None,
     ]
+    # Setup has already registered once. 0.1.4 counted from zero, which only
+    # held because setup silently failed to register (no HTTPS URL in tests).
+    calls_before = mock_auth.async_addwebhook.call_count
 
     await netatmo_webhook.async_register_webhook(hass, setup_integration)
     await hass.async_block_till_done()
@@ -48,7 +51,7 @@ async def test_registration_retries_after_transient_api_error(
     )
     await hass.async_block_till_done()
 
-    assert mock_auth.async_addwebhook.call_count == 2
+    assert mock_auth.async_addwebhook.call_count == calls_before + 2
 
 
 async def test_cloudhook_failure_is_inside_the_retry_envelope(

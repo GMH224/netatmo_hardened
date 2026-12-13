@@ -8,8 +8,8 @@ this file pins down is that the lifecycle actually honours them.
 
 Traceability: F-001 (push-event opt-in), E-010 (permanent webhook rejections).
 
-These tests require a real Home Assistant runtime and have not been executed in
-the authoring environment - see docs/VERIFICATION_REPORT.md.
+These tests require a real Home Assistant runtime. First executed in 0.1.5,
+against Home Assistant 2026.12.2 - see docs/VERIFICATION_REPORT.md.
 """
 
 from __future__ import annotations
@@ -150,7 +150,18 @@ async def test_unrelated_option_change_does_not_reload(
             mock_config_entry,
             options={
                 CONF_ENABLE_WEBHOOK: True,
-                "weather_areas": {"Somewhere": {}},
+                "weather_areas": {
+                    "Somewhere": {
+                        "area_name": "Somewhere",
+                        "lat_ne": 47.5,
+                        "lon_ne": 8.6,
+                        "lat_sw": 47.3,
+                        "lon_sw": 8.4,
+                        "mode": "avg",
+                        "show_on_map": False,
+                        "uuid": "8c5e6a52-7b0f-4f53-9d55-3a0f0d1c2b11",
+                    }
+                },
             },
         )
         await hass.async_block_till_done()

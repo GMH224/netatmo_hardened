@@ -13,8 +13,8 @@ goes unavailable during an outage reports nothing at the only moment anyone
 looks at it, and no amount of tier-1 coverage of the recorder would reveal
 that.
 
-These tests require a real Home Assistant runtime and have not been executed
-in the authoring environment - see docs/VERIFICATION_REPORT.md.
+These tests require a real Home Assistant runtime. First executed in 0.1.5,
+against Home Assistant 2026.12.2 - see docs/VERIFICATION_REPORT.md.
 """
 
 from __future__ import annotations

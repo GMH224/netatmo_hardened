@@ -136,6 +136,29 @@ failure, 0.1.1 corrected that by never giving up, and neither distinguished
 | F-004 | `helper.effective_poll_interval()` applies a per-publisher floor drawn from how often the source actually changes, taking `max()` with the rate-limit figure. | Upstream derives every interval from the **call budget** — 400/hour on own credentials, so divide by seven — and never from the data rate. A weather station whose modules publish every 300 s, indoor and outdoor alike, was polled every 85 s: ~18 API calls per measurement once homes are counted. Oversampling also spends a shared budget whose brake *freezes* polling rather than slowing it (audit §2.3), so redundant reads of one publisher starve every other. | Sensors refresh every 4 min instead of 2. **No measurement is lost** — the station produces one every 5 min either way. A change made in the Netatmo app on an installation without push takes up to 2 min instead of 1. | 12 tier-1 tests in `test_poll_scheduling.py`; 4 tier-2 tests |
 | F-003 | A home with no modules, or whose every module and room is disabled, gets no status publisher. Count logged. | Two situations produce a home polled for ever that can never yield an entity: one the Netatmo app created for an address never equipped (two of the reference account's three homes), and one whose contents the operator has disabled. Disabling a device stops its entities updating but not the API call, because `async_update_status` fetches the whole home. | 210 → 46 calls/hour on the reference account. No entity change for any home with enabled content. | 13 tier-1 tests in `test_poll_scheduling.py`; 6 tier-2 tests |
 
+## 2d. Review of the fork's own code (fixed in 0.1.5)
+
+Full analysis: [`AUDIT_0.1.5.md`](AUDIT_0.1.5.md). Reproductions are in
+`tests/integration/test_review_0_1_5.py` unless stated; each failed against
+0.1.4 before its fix.
+
+| ID | Location (pre-fix) | Defect | Severity | Fix | Verified by |
+| --- | --- | --- | --- | --- | --- |
+| R-01 | `webhook.py` ingress (C-8 fix) | Netatmo's activation and camera-reconnect notices have no `event_type` and were dropped; webhook never marked active, floodlight unavailable | High | `validate.control_message()`; dedicated `SIGNAL_WEBHOOK_CONTROL`; remote deactivation refused; e-mail not forwarded | 4 tier-2 tests (`test_activation_*`, `test_camera_reconnect_*`, `test_remote_deactivation_*`) |
+| R-02 | `event_validation.event_type()` | Any identifier accepted as an event type, incl. `"None"` (coordinator's signal); `SECURITY.md` claimed an allowlist | Medium-High | `EVENT_TYPE_PATTERN` shape rule — not a list, so smoke/CO types pass | 11 tier-2 cases; tier-1 fuzz property |
+| R-03 | `webhook.py:333`, `__init__.py` `manage_cloudhook` | Re-registration raised "Handler is already defined!"; uncancellable 30 s timer and one leaked unload handle per cloud disconnect | Medium | Unregister-then-register; `async_schedule_registration()` shares the single retry slot | 2 tier-2 tests + 5 pre-existing lifecycle tests that had never run |
+| R-04 | `webhook.py` `request.json()` | Body unbounded in size/depth; recorder-breaking depth accepted; discard warnings unbounded | Medium | `validate.parse_body()` (64 KiB, depth 10, total), `MAX_FANOUT = 16`, warn-once discards | 3 tier-2 tests; 4 tier-1 fuzz properties; end-to-end fuzzing |
+| R-05 | `telemetry.redact_error_message`, `webhook.py` error paths | Cloudhook URL not redacted; registration errors logged and shown unredacted | Medium | Generic URL rule (host kept, path dropped; Netatmo URLs kept), declared secrets removed, applied to every webhook error; made total | 2 tier-2 cases; 3 tier-1 fuzz properties |
+| R-06 | `services.py` `_register_webhook` | Action registered a webhook with push turned off | Low-Medium | `ServiceValidationError` (`push_events_disabled`) | 1 tier-2 test |
+| R-07 | `webhook._retry_delay` | `retry_after` unbounded | Low | `helper.bounded_retry_delay()` clamps to 30 s – 1 h | 2 tier-2 cases; tier-1 fuzz property |
+| R-08 | `hacs.json`, CI | Declared 2026.9 while relying on 2026.10 behaviour | Low | Minimum 2026.12; CI on 2026.12.2 | `test_hacs_floor_is_not_below_the_supported_baseline` |
+| R-09 | `diagnostics.py` | Ids and location in diagnostics | Low | `helper.pseudonymise_identifiers()`; location/account keys redacted | 1 tier-2 test; 2 tier-1 fuzz properties |
+| R-10 | `sensor.py` `NetatmoArea(**i)` | One malformed stored area failed the whole sensor platform | Medium | `helper.areas_from_options()` skips and names it | 1 tier-2 test; tier-1 fuzz property |
+| R-11 | `event_validation.merge_subevent` | Member's own `event_type` overrode the parent's past the `type` check; typeless members re-fired the parent | Low | Type only from the member's `type`; otherwise none | Found by fuzzing; 3 tier-1 tests in `test_identity_protection.py` |
+| R-12 | `helper.build_event_index` | Empty-id events overwrote each other; collision suffix unchecked | Low | `@`-prefixed, uniqueness-checked fallback keys | Found by fuzzing; tier-1 fuzz property |
+| R-13 | `media_source.async_parse_identifier` | `/` and `/events` raised `ValueError` | Low | Normalised before split; `Unresolvable` otherwise | Found by fuzzing; tier-2 property + 4 edge cases |
+| S-01 | `.github/workflows/*` | Mutable action refs, default token, credentials persisted, unpinned dependencies | Medium | SHA pins, `contents: read`, `persist-credentials: false`, hash-locked `requirements/`, Dependabot | Workflow review; locks verified by building clean environments |
+
 ### Note on F-003 and what it cannot do
 
 There is **no per-room fetch**. `async_update_status` returns an entire home

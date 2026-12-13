@@ -1,7 +1,7 @@
 # Platform Compatibility and Deprecation Sweep
 
-**Release:** 0.1.0 · Reviewed for 0.1.2: unchanged. 0.1.2 introduces no new Home Assistant API usage and no dependency change, so the deprecation sweep below still applies as written.
-**Baseline:** Home Assistant **2026.9**, Python **3.14.2**, pyatmo **9.9.0**
+**Release:** 0.1.5 · The minimum moved to **2026.12** at the operator's request (no older installation is in use), which also resolves R-08: 0.1.4 relied on 2026.10 OAuth-helper behaviour while declaring 2026.9. The 2026 deprecation sweep in §2 was made for 0.1.0 and has not been repeated for 2026.10–2026.12; the evidence for 2026.12 is the full suite passing on 2026.12.2 with no deprecation warning from this integration.
+**Baseline:** Home Assistant **2026.12**, Python **3.14.2**, pyatmo **9.9.0**
 
 This document exists because the version this release replaced declared a
 supported floor two years below what its own source required (defect P0-1).
@@ -15,11 +15,23 @@ force an unplanned rebuild.
 
 | Component | Supported | Notes |
 | --- | --- | --- |
-| Home Assistant | **≥ 2026.9.0** | Declared in `hacs.json`; CI tests 2026.9.0 and 2026.9.3 |
-| Python | **≥ 3.14.2** | Required by HA 2026.3+; the integration relies on PEP 649 lazy annotations |
+| Home Assistant | **≥ 2026.12.0** | Declared in `hacs.json`; CI runs the full tier 2 suite on 2026.12.2 (see §1a) |
+| Python | **≥ 3.14.2** | Required by HA 2026.3+. Since 0.1.5 the source also uses PEP 758 `except A, B:`, so Python 3.14 is required to parse it; CI no longer runs 3.11–3.13 |
 | pyatmo | **== 9.9.0** | Pinned. See §4 |
 
-### Why the floor is 2026.9 and not lower
+### 1a. Testing against 2026.12 (0.1.5)
+
+`pytest-homeassistant-custom-component`, the only packaged harness for custom
+integrations, lags Home Assistant: its newest release (0.13.375) pins
+2026.10.4 and cannot load on 2026.12. Tier 2 therefore runs through
+`tests/integration/run_tier2.py`, which imports Home Assistant before the
+harness (2026.12 aliases `httpx` at import and refuses if it is already
+loaded) and re-exports one test helper at its pre-2026.11 location. The exact
+environment is hash-locked in `requirements/tier2.txt`, with the harness's
+2026.10 pins lifted by `requirements/tier2-overrides.txt`. When the harness
+catches up, the launcher reduces to `pytest.main()` and can be removed.
+
+### Why the floor was 2026.9 (0.1.0 – 0.1.4)
 
 Three independent constraints, each of which alone rules out older releases:
 

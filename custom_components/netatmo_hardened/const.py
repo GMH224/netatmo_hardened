@@ -249,6 +249,20 @@ CAMERA_CONNECTION_WEBHOOKS = [
     WEBHOOK_NDB_CONNECTION,
 ]
 
+# [hardened-fork] R-01 / R-02. Control messages - payloads without an
+# event_type - that Netatmo itself sends and that the coordinator acts on.
+# Deactivation is deliberately absent: it is a local signal raised when this
+# integration unregisters, and a remote sender must not be able to forge it.
+ACCEPTED_CONTROL_PUSH_TYPES = frozenset(
+    {WEBHOOK_ACTIVATION, *CAMERA_CONNECTION_WEBHOOKS}
+)
+
+# Dispatcher signal for control messages. Upstream reused the event signal
+# with the event type "None", so any payload naming that type reached the
+# coordinator. The hyphen cannot occur in a validated event type, so no
+# payload can name this signal.
+SIGNAL_WEBHOOK_CONTROL = f"signal-{DOMAIN}-webhook-control"
+
 # Alimentation status (alim_status) for cameras and door bells (NDB).
 # For NDB there is no monitoring attribute in status but only alim_status.
 # 2 = Full power/online for NDB (and also Correct power adapter for NACamera).

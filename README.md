@@ -15,7 +15,7 @@ fallback**: if this fork ever breaks on an upgrade, disable it and the built-in
 integration takes over. A fork that shadows the core domain masks it, so a
 breakage takes Netatmo out entirely.
 
-**Version 0.1.4** · Home Assistant **2026.9+** · Python **3.14.2+** · pyatmo **9.9.0**
+**Version 0.1.5** · Home Assistant **2026.12+** · Python **3.14.2+** · pyatmo **9.9.0**
 
 ---
 
@@ -46,6 +46,32 @@ fixed were not:
 All of the above are fixed. See [`CHANGELOG.md`](CHANGELOG.md) for the complete
 list and [`docs/DEFECT_REGISTER.md`](docs/DEFECT_REGISTER.md) for each defect
 traced to its fix and test.
+
+### Security review and fuzzing (0.1.5)
+
+0.1.5 reviewed the fork's own code against what Netatmo and Home Assistant
+actually do, rather than against our description of them, and ran the
+integration test suite for the first time. Highlights:
+
+- Netatmo's **"webhook activated" notice was being discarded** by the fork's
+  own input validation, so camera floodlights stayed unavailable.
+- A payload could name an **internal signal** as its event type; the event-type
+  allowlist the security document described did not exist. Event types now
+  follow a strict shape rule that still lets smoke and CO alarms through.
+- Re-registering the webhook after a **Home Assistant Cloud reconnect** raised
+  "Handler is already defined!" and leaked a timer per disconnect.
+- Webhook bodies are bounded in size and depth; Home Assistant Cloud webhook
+  addresses are redacted from every log line and repair issue; turning push
+  events off can no longer be undone by an action; diagnostics pseudonymise
+  every home, module and room id.
+- Every trust-boundary function is **fuzzed** on every push, and the webhook is
+  fuzzed end to end through Home Assistant's HTTP stack. Fuzzing found three
+  further defects, fixed in this release.
+- CI actions are pinned to commit SHAs with a read-only token, and every
+  dependency is hash-locked.
+
+Minimum Home Assistant is now **2026.12**. Details:
+[`docs/AUDIT_0.1.5.md`](docs/AUDIT_0.1.5.md).
 
 ### Polling matched to the data (0.1.4)
 
@@ -119,7 +145,7 @@ Home Assistant Cloud and want push back, it is one switch. See
 
 | | Minimum | Notes |
 | --- | --- | --- |
-| Home Assistant | **2026.9.0** | Tested against 2026.9.0 and 2026.9.3 in CI |
+| Home Assistant | **2026.12.0** | Full integration suite runs against 2026.12.2 in CI |
 | Python | **3.14.2** | Required by HA 2026.3+ |
 | pyatmo | 9.9.0 | Installed automatically; pinned deliberately |
 
@@ -196,32 +222,39 @@ automations:
 | [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) | Platform baseline and the 2026 deprecation sweep |
 | [`docs/MIGRATION.md`](docs/MIGRATION.md) | Cut-over from the built-in integration, preserving entity IDs |
 | [`docs/COMMISSIONING.md`](docs/COMMISSIONING.md) | **Soak checklist — work through this before any unattended deployment** |
-| [`docs/RELEASE_0.1.0.md`](docs/RELEASE_0.1.0.md) | Release record and acceptance criteria |
+| [`docs/RELEASE_0.1.5.md`](docs/RELEASE_0.1.5.md) | Current release record |
+| [`docs/AUDIT_0.1.5.md`](docs/AUDIT_0.1.5.md) | Security review, findings R-01 – R-13 and S-01, fuzzing |
+| [`docs/RELEASE_0.1.0.md`](docs/RELEASE_0.1.0.md) | First release record and acceptance criteria |
 | [`docs/SECURITY.md`](docs/SECURITY.md) | Trust boundaries and reporting |
 
 ## Development
 
 ```bash
-# Tier 1 - pure logic, no Home Assistant needed, any Python >= 3.11
-pip install pytest==8.3.4
+# Tier 1 - pure logic and property-based fuzzing, no Home Assistant needed
+pip install --require-hashes -r requirements/tier1.txt
 pytest tests/unit -v
+HYPOTHESIS_PROFILE=long pytest tests/unit/test_fuzz.py   # deep search, ~20 min
 
-# Tier 2 - integration, requires Python >= 3.14.2
-pip install -r requirements_test.txt
-pytest tests/integration -v
+# Tier 2 - integration against Home Assistant 2026.12, through its real HTTP
+# stack. The lock is complete, hence --no-deps; run_tier2.py explains the
+# launcher (docs/COMPATIBILITY.md section 1a).
+pip install --no-deps --require-hashes -r requirements/tier2.txt
+python tests/integration/run_tier2.py -v
+FUZZ_ITERATIONS=20000 python tests/integration/run_tier2.py test_fuzz_webhook.py
 
 # Static analysis
+pip install --require-hashes -r requirements/lint.txt
 ruff check custom_components tests
 ruff format --check custom_components tests
 
-# Compile gate - ruff check is NOT a syntax gate; see docs/AUDIT_0.1.3.md
+# Compile gate - ruff check is NOT a syntax gate
 python -c "import pathlib;[compile(f.read_text(),str(f),'exec') for f in pathlib.Path('.').rglob('*.py') if '__pycache__' not in str(f)]"
 ```
 
 The test suite is split deliberately. Tier 1 covers the logic where a silent
 defect changes what the integration *does* — control-path arithmetic and
-webhook ingress validation — and runs anywhere, with nothing but pytest
-installed. Tier 2 covers lifecycle and recovery behaviour that genuinely needs
+webhook ingress validation — and runs anywhere Python 3.14 runs, with no
+Home Assistant installed. Tier 2 covers lifecycle and recovery behaviour that genuinely needs
 a Home Assistant runtime.
 
 ## Known limitations

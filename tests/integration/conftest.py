@@ -61,6 +61,36 @@ def _make_config_entry(options: dict) -> MockConfigEntry:
     )
 
 
+@pytest.fixture(autouse=True)
+def mock_oauth_implementation():
+    """Resolve the entry's OAuth implementation without a cloud account.
+
+    Entries in this suite use ``auth_implementation: cloud``. Since Home
+    Assistant 2026.12 an implementation that cannot be resolved raises
+    ``UnknownImplementationError`` during setup, which fails the entry as an
+    authentication problem before any of the behaviour under test runs. Every
+    test here already patches ``OAuth2Session``, so the implementation is
+    never used for a real token exchange; it only has to exist.
+    """
+    with patch(
+        "custom_components.netatmo_hardened.async_get_config_entry_implementation",
+        AsyncMock(return_value=MagicMock()),
+    ) as mock:
+        yield mock
+
+
+@pytest.fixture(autouse=True)
+async def external_https_url(hass: HomeAssistant) -> None:
+    """Give the test instance a public HTTPS address.
+
+    Netatmo only accepts a webhook on HTTPS port 443, and the integration
+    refuses to register one otherwise. Without an external URL the test
+    instance's webhook URL is plain ``http://``, so every registration test
+    would exercise that refusal instead of the behaviour it names.
+    """
+    await hass.config.async_update(external_url="https://example.com")
+
+
 @pytest.fixture
 def mock_config_entry() -> MockConfigEntry:
     """Return a configured Netatmo config entry with push events enabled.
@@ -116,6 +146,16 @@ def mock_account():
         account.modules = {}
         account.public_weather_areas = {}
         account.raw_data = {}
+
+        def _register_public_weather_area(*_args, area_id: str, **_kwargs) -> str:
+            # pyatmo registers the area synchronously, and the public sensors
+            # read it back from `public_weather_areas` in their constructor.
+            account.public_weather_areas[area_id] = MagicMock()
+            return area_id
+
+        account.register_public_weather_area = MagicMock(
+            side_effect=_register_public_weather_area
+        )
         yield account
 
 
@@ -142,3 +182,21 @@ async def setup_integration(
 def data_handler(setup_integration) -> MagicMock:
     """Return the integration's runtime data handler."""
     return setup_integration.runtime_data
+
+
+# Hypothesis search depth for the tier 2 property tests (see tests/unit/conftest.py).
+try:
+    from hypothesis import HealthCheck, settings
+except ImportError:  # pragma: no cover
+    pass
+else:
+    import os
+
+    settings.register_profile("ci", max_examples=300, deadline=None)
+    settings.register_profile(
+        "long",
+        max_examples=20_000,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "ci"))

@@ -199,7 +199,17 @@ def async_parse_identifier(
     if not item.identifier or "/" not in item.identifier:
         return "events", "", None
 
-    source, path = item.identifier.lstrip("/").split("/", 1)
+    # [hardened-fork] R-13, found by fuzzing. 0.1.4 split after stripping
+    # leading slashes, so "/" and "/events" - which pass the check above -
+    # left nothing to split and raised a raw ValueError from the media
+    # browser instead of a clean "not found".
+    stripped = item.identifier.lstrip("/")
+    if "/" not in stripped:
+        if stripped in ("", "events"):
+            return "events", "", None
+        raise Unresolvable("Unknown source directory.")
+
+    source, path = stripped.split("/", 1)
 
     if source != "events":
         raise Unresolvable("Unknown source directory.")

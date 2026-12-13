@@ -1,0 +1,23 @@
+# Tier 2 (integration). Home Assistant at the declared minimum, the harness,
+# and the libraries of the built-in components this integration loads
+# (cloud, camera, media_source, webhook, conversation/assist via cloud).
+homeassistant==2026.12.2
+pyatmo==9.9.0
+pytest-homeassistant-custom-component==0.13.375
+hypothesis==6.173.2
+hass-nabucasa==2.9.1
+PyTurboJPEG==1.8.3
+ha-ffmpeg==3.2.2
+mutagen==1.48.1
+SQLAlchemy==2.1.9
+fnv-hash-fast==2.0.3
+psutil-home-assistant==0.0.1
+hassil==3.13.1
+home-assistant-intents==2026.12.1
+gazetteer-matcher==1.1.0
+pymicro-vad==1.0.1
+pyspeex-noise==1.0.2
+openai==3.26.0
+cronsim==2.8
+securetar==2026.10.0
+aiohasupervisor==0.11.0

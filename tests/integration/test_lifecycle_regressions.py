@@ -25,6 +25,20 @@ from custom_components.netatmo_hardened import webhook as netatmo_webhook
 # E-001 - a routine OAuth token refresh must not reload the integration
 # ---------------------------------------------------------------------------
 
+# A public weather area exactly as the options flow stores it. 0.1.4 used
+# ``{}``, which the flow can never produce; since 0.1.5 an incomplete area is
+# skipped (R-10), so it no longer stands in for a real one.
+VALID_AREA = {
+    "area_name": "Somewhere",
+    "lat_ne": 47.5,
+    "lon_ne": 8.6,
+    "lat_sw": 47.3,
+    "lon_sw": 8.4,
+    "mode": "avg",
+    "show_on_map": False,
+    "uuid": "8c5e6a52-7b0f-4f53-9d55-3a0f0d1c2b11",
+}
+
 
 async def test_token_refresh_does_not_reload(
     hass: HomeAssistant, setup_integration
@@ -92,7 +106,13 @@ async def test_options_change_still_refreshes_public_weather(
     )
 
     hass.config_entries.async_update_entry(
-        setup_integration, options={"weather_areas": {"Somewhere": {}}}
+        setup_integration,
+        # Keep the existing options: replacing them wholesale would also turn
+        # push events off, which is the one option change that reloads.
+        options={
+            **setup_integration.options,
+            "weather_areas": {"Somewhere": VALID_AREA},
+        },
     )
     await hass.async_block_till_done()
 
